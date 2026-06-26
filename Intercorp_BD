@@ -1,0 +1,517 @@
+"""
+build_tables.py
+---------------
+Lee:
+  - financial_spreadsheet_1Q26.xlsx  → hoja "IFS" con tablas por Business Line
+  - Financial_Summary_Q1'26.xlsx     → hoja "Inretail" con tabla de indicadores por formato
+
+Produce:
+  output_tables.xlsx  con las dos hojas mencionadas.
+
+Rutas configurables en CONFIG (ajusta BASE_DIR según tu entorno).
+"""
+
+import re
+import openpyxl
+from openpyxl import load_workbook
+from openpyxl.styles import (
+    Font, PatternFill, Alignment, Border, Side, numbers
+)
+from openpyxl.utils import get_column_letter
+
+# ─────────────────────────────────────────────
+# CONFIG – ajusta la ruta base según tu equipo
+# ─────────────────────────────────────────────
+BASE_DIR   = r"C:\Users\usuario\OneDrive\Desktop\AFP INTEGRA\ESG\Riesgos Fisicos\2026\Inputs"
+IFS_FILE   = BASE_DIR + r"\financial_spreadsheet_1Q26.xlsx"
+INRET_FILE = BASE_DIR + r"\Financial_Summary_Q1'26.xlsx"
+OUTPUT     = BASE_DIR + r"\output_tables.xlsx"
+
+# ─────────────────────────────────────────────
+# ESTILOS
+# ─────────────────────────────────────────────
+HEADER_BL_FILL  = PatternFill("solid", fgColor="1F4E79")   # azul oscuro – título business line
+HEADER_SEC_FILL = PatternFill("solid", fgColor="2E75B6")   # azul medio – P&L / Balance Sheet
+HEADER_QTR_FILL = PatternFill("solid", fgColor="BDD7EE")   # azul claro – fila de trimestres
+ROW_ALT_FILL    = PatternFill("solid", fgColor="DEEAF1")   # alternado filas
+
+WHITE_FONT  = Font(name="Calibri", bold=True, color="FFFFFF", size=10)
+BLACK_BOLD  = Font(name="Calibri", bold=True, color="000000", size=10)
+BLACK_NORM  = Font(name="Calibri", bold=False, color="000000", size=9)
+QTR_FONT    = Font(name="Calibri", bold=True, color="1F4E79", size=9)
+
+THIN = Side(border_style="thin", color="B8CCE4")
+BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+
+CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
+LEFT   = Alignment(horizontal="left",   vertical="center", wrap_text=True)
+RIGHT  = Alignment(horizontal="right",  vertical="center")
+
+
+def style_cell(cell, value=None, font=None, fill=None,
+               align=None, border=None, num_format=None):
+    if value is not None:
+        cell.value = value
+    if font:
+        cell.font = font
+    if fill:
+        cell.fill = fill
+    if align:
+        cell.alignment = align
+    if border:
+        cell.border = border
+    if num_format:
+        cell.number_format = num_format
+
+
+# ═══════════════════════════════════════════════════════════
+#  PARTE 1 – HOJA "IFS"
+# ═══════════════════════════════════════════════════════════
+
+def _clean_quarter(val):
+    """'1Q18' → '1Q18'  |  '03.31.18' → '03.31.18'  (pasa sin cambio)"""
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _parse_ifs_sheet(ws):
+    """
+    Extrae del workbook de IFS las dos secciones (P&L y Balance Sheet)
+    de una hoja de segmento.
+    Devuelve:
+        quarters_pl   : list[str]   encabezados fila 7  (ej. ['1Q18','2Q18',...])
+        quarters_bs   : list[str]   encabezados fila 33 (ej. ['03.31.18',...])
+        pl_rows       : list[(label, [values])]
+        bs_sections   : list[(section_label, [(label, [values])])]
+    """
+    all_rows = list(ws.iter_rows(values_only=True))
+
+    # ── Cabeceras de trimestres ──
+    row7  = all_rows[6]   # índice 6 = fila 7
+    row33 = all_rows[32]  # índice 32 = fila 33
+
+    quarters_pl = [_clean_quarter(v) for v in row7  if _clean_quarter(v)]
+    quarters_bs = [_clean_quarter(v) for v in row33 if _clean_quarter(v)]
+
+    # ── Columnas de datos (empiezan en col índice 3 = D) ──
+    # Para P&L: filas 9-27 (índices 8-26)
+    pl_rows = []
+    for idx in range(8, 27):   # rows 9 to 27
+        row = all_rows[idx]
+        label = row[1]
+        if label is None or str(label).strip() == "":
+            continue
+        values = list(row[3 : 3 + len(quarters_pl)])
+        pl_rows.append((str(label).strip(), values))
+
+    # ── Balance Sheet: filas 35-56 (índices 34-55) ──
+    # Identificar secciones por filas de encabezado
+    bs_sections = []
+    current_section = None
+    for idx in range(34, min(56, len(all_rows))):
+        row = all_rows[idx]
+        label = row[1]
+        if label is None or str(label).strip() == "":
+            continue
+        label_s = str(label).strip()
+        # Detectar filas de sección (sin valores numéricos)
+        values_raw = list(row[3 : 3 + len(quarters_bs)])
+        has_values = any(v not in (None, 0, "") and isinstance(v, (int, float)) for v in values_raw)
+        all_zero   = all(v in (None, 0, "") for v in values_raw)
+
+        if all_zero and not has_values:
+            # Es una fila de sección / encabezado
+            current_section = label_s
+            bs_sections.append((current_section, []))
+        else:
+            if not bs_sections:
+                bs_sections.append(("Assets", []))
+                current_section = "Assets"
+            bs_sections[-1][1].append((label_s, values_raw))
+
+    return quarters_pl, quarters_bs, pl_rows, bs_sections
+
+
+def build_ifs_sheet(wb_out, wb_ifs):
+    """
+    Construye la hoja 'IFS' en wb_out a partir de wb_ifs.
+    Estructura: por cada Business Line (hoja de segmento),
+    tabla P&L y tabla Balance Sheet.
+    """
+    ws_out = wb_out.create_sheet("IFS")
+
+    # Detectar hojas de segmento: cualquier hoja que NO sea 'IFS'
+    segment_sheets = [s for s in wb_ifs.sheetnames if s != "IFS"]
+
+    current_row = 1
+
+    for seg_name in segment_sheets:
+        ws_seg = wb_ifs[seg_name]
+        quarters_pl, quarters_bs, pl_rows, bs_sections = _parse_ifs_sheet(ws_seg)
+
+        # ── Título del Business Line ──
+        title_cell = ws_out.cell(row=current_row, column=1)
+        style_cell(title_cell, value=seg_name,
+                   font=WHITE_FONT, fill=HEADER_BL_FILL,
+                   align=CENTER, border=BORDER)
+        ws_out.merge_cells(
+            start_row=current_row, start_column=1,
+            end_row=current_row,   end_column=2 + len(quarters_pl)
+        )
+        ws_out.row_dimensions[current_row].height = 20
+        current_row += 1
+
+        # ───────────────────────────────────
+        #  P&L
+        # ───────────────────────────────────
+        # Sub-título sección
+        sec_cell = ws_out.cell(row=current_row, column=1)
+        style_cell(sec_cell, value="P&L Statement (S/ million)",
+                   font=WHITE_FONT, fill=HEADER_SEC_FILL,
+                   align=CENTER, border=BORDER)
+        ws_out.merge_cells(
+            start_row=current_row, start_column=1,
+            end_row=current_row,   end_column=2 + len(quarters_pl)
+        )
+        ws_out.row_dimensions[current_row].height = 18
+        current_row += 1
+
+        # Fila de trimestres P&L
+        ws_out.cell(row=current_row, column=1).value = "Business Line"
+        ws_out.cell(row=current_row, column=1).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=1).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=1).alignment = CENTER
+        ws_out.cell(row=current_row, column=1).border = BORDER
+
+        ws_out.cell(row=current_row, column=2).value = "Account"
+        ws_out.cell(row=current_row, column=2).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=2).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=2).alignment = CENTER
+        ws_out.cell(row=current_row, column=2).border = BORDER
+
+        for q_idx, qtr in enumerate(quarters_pl):
+            c = ws_out.cell(row=current_row, column=3 + q_idx)
+            style_cell(c, value=qtr, font=QTR_FONT, fill=HEADER_QTR_FILL,
+                       align=CENTER, border=BORDER)
+        ws_out.row_dimensions[current_row].height = 16
+        current_row += 1
+
+        # Filas de datos P&L
+        for r_idx, (label, values) in enumerate(pl_rows):
+            fill = ROW_ALT_FILL if r_idx % 2 == 0 else None
+            c_bl = ws_out.cell(row=current_row, column=1)
+            style_cell(c_bl, value=seg_name,
+                       font=BLACK_NORM,
+                       fill=fill, align=LEFT, border=BORDER)
+
+            c_lbl = ws_out.cell(row=current_row, column=2)
+            style_cell(c_lbl, value=label,
+                       font=BLACK_NORM,
+                       fill=fill, align=LEFT, border=BORDER)
+
+            for q_idx, val in enumerate(values):
+                c_val = ws_out.cell(row=current_row, column=3 + q_idx)
+                style_cell(c_val, value=val,
+                           font=BLACK_NORM, fill=fill,
+                           align=RIGHT, border=BORDER,
+                           num_format='#,##0.00')
+            current_row += 1
+
+        current_row += 1  # línea en blanco
+
+        # ───────────────────────────────────
+        #  Balance Sheet
+        # ───────────────────────────────────
+        sec_cell2 = ws_out.cell(row=current_row, column=1)
+        style_cell(sec_cell2,
+                   value="Statement of Financial Position (S/ million)",
+                   font=WHITE_FONT, fill=HEADER_SEC_FILL,
+                   align=CENTER, border=BORDER)
+        ws_out.merge_cells(
+            start_row=current_row, start_column=1,
+            end_row=current_row,   end_column=2 + len(quarters_bs)
+        )
+        ws_out.row_dimensions[current_row].height = 18
+        current_row += 1
+
+        # Fila de fechas (trimestres BS)
+        ws_out.cell(row=current_row, column=1).value = "Business Line"
+        ws_out.cell(row=current_row, column=1).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=1).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=1).alignment = CENTER
+        ws_out.cell(row=current_row, column=1).border = BORDER
+
+        ws_out.cell(row=current_row, column=2).value = "Account"
+        ws_out.cell(row=current_row, column=2).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=2).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=2).alignment = CENTER
+        ws_out.cell(row=current_row, column=2).border = BORDER
+
+        for q_idx, qtr in enumerate(quarters_bs):
+            c = ws_out.cell(row=current_row, column=3 + q_idx)
+            style_cell(c, value=qtr, font=QTR_FONT, fill=HEADER_QTR_FILL,
+                       align=CENTER, border=BORDER)
+        ws_out.row_dimensions[current_row].height = 16
+        current_row += 1
+
+        # Secciones y filas de Balance Sheet
+        for sec_label, rows_list in bs_sections:
+            # Fila de sección (Assets / Liabilities and equity / etc.)
+            c_sec = ws_out.cell(row=current_row, column=1)
+            style_cell(c_sec, value=sec_label,
+                       font=BLACK_BOLD, fill=HEADER_QTR_FILL,
+                       align=LEFT, border=BORDER)
+            ws_out.merge_cells(
+                start_row=current_row, start_column=1,
+                end_row=current_row,   end_column=2 + len(quarters_bs)
+            )
+            ws_out.row_dimensions[current_row].height = 15
+            current_row += 1
+
+            for r_idx, (label, values) in enumerate(rows_list):
+                fill = ROW_ALT_FILL if r_idx % 2 == 0 else None
+                c_bl  = ws_out.cell(row=current_row, column=1)
+                style_cell(c_bl, value=seg_name,
+                           font=BLACK_NORM, fill=fill,
+                           align=LEFT, border=BORDER)
+
+                c_lbl = ws_out.cell(row=current_row, column=2)
+                style_cell(c_lbl, value=label,
+                           font=BLACK_NORM, fill=fill,
+                           align=LEFT, border=BORDER)
+
+                for q_idx, val in enumerate(values):
+                    c_val = ws_out.cell(row=current_row, column=3 + q_idx)
+                    style_cell(c_val, value=val,
+                               font=BLACK_NORM, fill=fill,
+                               align=RIGHT, border=BORDER,
+                               num_format='#,##0.00')
+                current_row += 1
+
+        current_row += 2  # separador entre segmentos
+
+    # ── Anchos de columna ──
+    ws_out.column_dimensions["A"].width = 26   # Business Line
+    ws_out.column_dimensions["B"].width = 44   # Account
+    # Columnas de trimestres
+    max_q = max(len(quarters_pl), len(quarters_bs)) if segment_sheets else 0
+    for i in range(max_q):
+        col_letter = get_column_letter(3 + i)
+        ws_out.column_dimensions[col_letter].width = 12
+
+    # Freeze panes: fijar primeras 2 columnas
+    ws_out.freeze_panes = "C1"
+
+
+# ═══════════════════════════════════════════════════════════
+#  PARTE 2 – HOJA "Inretail"
+# ═══════════════════════════════════════════════════════════
+
+# Indicadores financieros: (row_title_0indexed, quarter_header_row_0indexed, data_rows_0indexed)
+INDICATOR_BLOCKS = [
+    ("Revenues by Format",       8,  [9, 10, 11]),   # rows 9→10,11,12 (0-indexed: 8→9,10,11)
+    ("Gross Profit by Format",  19,  [20, 21, 22]),
+    ("Gross Margin by Format",  31,  [32, 33, 34]),
+    ("EBITDA by Format",        43,  [44, 45, 46]),
+    ("EBITDA Margin by Format", 55,  [56, 57, 58]),
+]
+
+# Business lines que queremos conservar (normalizado)
+TARGET_BL = {"Food Retail", "Pharma", "Shopping Malls"}
+
+
+def _normalize_label(raw):
+    """
+    Quita sufijos/notas entre paréntesis y espacios extras.
+    'Shopping Malls (1)' → 'Shopping Malls'
+    'Food Retail (1)'    → 'Food Retail'
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    s = re.sub(r"\s*\(.*?\)\s*$", "", s).strip()
+    return s
+
+
+def _parse_quarter_header(val):
+    """
+    '1Q15\\n1T15' → '1Q15'    (toma la primera parte antes del salto de línea)
+    '2Q24\\n2T24' → '2Q24'
+    2015  (int)   → None  (es un año, lo ignoramos)
+    None          → None
+    """
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return None   # es un año → ignorar
+    s = str(val).strip()
+    # Tomar solo la primera línea
+    first = s.split("\n")[0].strip()
+    # Verificar que parece un trimestre: dígito + Q + dígitos
+    if re.match(r"^\d+Q\d+", first, re.IGNORECASE):
+        return first
+    return None
+
+
+def build_inretail_sheet(wb_out, wb_inret):
+    """
+    Construye la hoja 'Inretail' en wb_out a partir de la hoja 'Fin. Info'
+    de wb_inret.
+
+    Estructura de salida:
+        Indicador | Business Line | 1Q15 | 2Q15 | ... | 1Q26
+    (filas anidadas: primero un bloque por indicador, luego las 3 BL)
+    """
+    ws_in  = wb_inret["Fin. Info"]
+    ws_out = wb_out.create_sheet("Inretail")
+
+    all_rows = list(ws_in.iter_rows(values_only=True))
+
+    # ── Extraer el mapa col_index → quarter_label desde la primera cabecera ──
+    # Usamos el bloque 0 (fila 9, índice 8) como referencia de columnas
+    reference_header_row = all_rows[8]
+    col_to_qtr = {}
+    for i, v in enumerate(reference_header_row):
+        q = _parse_quarter_header(v)
+        if q is not None:
+            col_to_qtr[i] = q
+
+    # Lista ordenada de columnas de trimestre
+    quarter_cols   = sorted(col_to_qtr.keys())
+    quarter_labels = [col_to_qtr[c] for c in quarter_cols]
+
+    # ── Cabecera de la hoja de salida ──
+    ws_out.cell(row=1, column=1).value = "Inretail - Financial Information by Segment"
+    ws_out.cell(row=1, column=1).font  = WHITE_FONT
+    ws_out.cell(row=1, column=1).fill  = HEADER_BL_FILL
+    ws_out.cell(row=1, column=1).alignment = CENTER
+    ws_out.merge_cells(start_row=1, start_column=1,
+                       end_row=1,   end_column=2 + len(quarter_labels))
+    ws_out.row_dimensions[1].height = 22
+
+    ws_out.cell(row=2, column=1).value = "PEN MM"
+    ws_out.cell(row=2, column=1).font  = Font(name="Calibri", italic=True, size=9)
+    ws_out.cell(row=2, column=1).alignment = LEFT
+    ws_out.merge_cells(start_row=2, start_column=1,
+                       end_row=2,   end_column=2 + len(quarter_labels))
+
+    current_row = 4
+
+    # ── Procesar cada bloque de indicador ──
+    for block_name, _unused_qrow_idx, data_row_indices in INDICATOR_BLOCKS:
+
+        # Sub-encabezado del indicador
+        c_ind = ws_out.cell(row=current_row, column=1)
+        style_cell(c_ind, value=block_name,
+                   font=WHITE_FONT, fill=HEADER_SEC_FILL,
+                   align=CENTER, border=BORDER)
+        ws_out.merge_cells(
+            start_row=current_row, start_column=1,
+            end_row=current_row,   end_column=2 + len(quarter_labels)
+        )
+        ws_out.row_dimensions[current_row].height = 18
+        current_row += 1
+
+        # Fila de trimestres
+        ws_out.cell(row=current_row, column=1).value = "Indicator"
+        ws_out.cell(row=current_row, column=1).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=1).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=1).alignment = CENTER
+        ws_out.cell(row=current_row, column=1).border = BORDER
+
+        ws_out.cell(row=current_row, column=2).value = "Business Line"
+        ws_out.cell(row=current_row, column=2).font  = QTR_FONT
+        ws_out.cell(row=current_row, column=2).fill  = HEADER_QTR_FILL
+        ws_out.cell(row=current_row, column=2).alignment = CENTER
+        ws_out.cell(row=current_row, column=2).border = BORDER
+
+        for q_idx, qlabel in enumerate(quarter_labels):
+            c = ws_out.cell(row=current_row, column=3 + q_idx)
+            style_cell(c, value=qlabel, font=QTR_FONT, fill=HEADER_QTR_FILL,
+                       align=CENTER, border=BORDER)
+        ws_out.row_dimensions[current_row].height = 16
+        current_row += 1
+
+        # Filas de datos (3 business lines)
+        alt = 0
+        for dr_idx, data_row_0idx in enumerate(data_row_indices):
+            raw_row = all_rows[data_row_0idx]
+            raw_label = raw_row[1]
+            bl_label  = _normalize_label(raw_label)
+
+            # Filtrar solo las BL objetivo
+            if bl_label not in TARGET_BL:
+                continue
+
+            fill = ROW_ALT_FILL if alt % 2 == 0 else None
+            alt += 1
+
+            # Columna 1: indicador
+            c_ind2 = ws_out.cell(row=current_row, column=1)
+            style_cell(c_ind2, value=block_name,
+                       font=BLACK_NORM, fill=fill, align=LEFT, border=BORDER)
+
+            # Columna 2: business line
+            c_bl2 = ws_out.cell(row=current_row, column=2)
+            style_cell(c_bl2, value=bl_label,
+                       font=BLACK_NORM, fill=fill, align=LEFT, border=BORDER)
+
+            # Determinar formato numérico (márgenes son fracciones 0-1)
+            is_margin = "Margin" in block_name
+            num_fmt = "0.00%" if is_margin else "#,##0.00"
+
+            # Valores por trimestre
+            for q_idx, col_i in enumerate(quarter_cols):
+                val = raw_row[col_i] if col_i < len(raw_row) else None
+                c_val = ws_out.cell(row=current_row, column=3 + q_idx)
+                style_cell(c_val, value=val,
+                           font=BLACK_NORM, fill=fill,
+                           align=RIGHT, border=BORDER,
+                           num_format=num_fmt)
+            current_row += 1
+
+        current_row += 1   # separador entre bloques
+
+    # ── Anchos de columna ──
+    ws_out.column_dimensions["A"].width = 28   # Indicator
+    ws_out.column_dimensions["B"].width = 16   # Business Line
+    for i in range(len(quarter_labels)):
+        col_letter = get_column_letter(3 + i)
+        ws_out.column_dimensions[col_letter].width = 9
+
+    ws_out.freeze_panes = "C4"
+
+
+# ═══════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════
+
+def main():
+    print("Leyendo archivos fuente...")
+    wb_ifs   = load_workbook(IFS_FILE,   read_only=True, data_only=True)
+    wb_inret = load_workbook(INRET_FILE, read_only=True, data_only=True)
+
+    print("Creando workbook de salida...")
+    wb_out = openpyxl.Workbook()
+    # Eliminar la hoja por defecto
+    default = wb_out.active
+    wb_out.remove(default)
+
+    print("Construyendo hoja IFS...")
+    build_ifs_sheet(wb_out, wb_ifs)
+
+    print("Construyendo hoja Inretail...")
+    build_inretail_sheet(wb_out, wb_inret)
+
+    wb_ifs.close()
+    wb_inret.close()
+
+    print(f"Guardando en: {OUTPUT}")
+    wb_out.save(OUTPUT)
+    print("¡Listo! Archivo guardado correctamente.")
+
+
+if __name__ == "__main__":
+    main()
