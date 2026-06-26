@@ -1,0 +1,209 @@
+Voy a darte el bloque y las inserciones, pero primero confirmo dos cosas en tu código para que todo calce exacto: cómo `build_model` espera el DataFrame de entrada (para reutilizarlo y no reinventar geocodificación/scores) y cómo se lee el AUM por emisor de "Valorización".
+
+Ya tengo claro `build_model` (puedo reutilizarlo: shapeo los activos del holding como un DataFrame de "producción" y él hace geocodificación, normalización por peso, scores y aportes). Ahora ubico el sheet de "Valorización", la llamada a `merge_sectores` y el manejo de `emp_sector` en `main()`.
+
+Tengo casi todo: `sheet_val = pick_sheet(...)` (5356), `load_exposicion_sector` para leer AUM por emisor, y `merge_sectores` (def 1732). Veo la zona de `main()` donde se arman sectores, se hace `merge_sectores` y se define `emp_sector`, para anclar las inserciones.
+
+`_add_sector(...)` es justo el helper que debo reutilizar (hace `build_model` + `append` + `emp_sector`). Y la sección "EMPRESAS CON HOJA PROPIA" es el patrón gemelo. Veo el resto de ese loop y `load_empresa_hoja` para que mi DataFrame del holding calce exacto.
+
+Tengo el mapa completo. Reuso `_add_sector` (que ya hace `build_model`+append+`emp_sector`) y anclo antes de `merge_sectores` (línea 5496). Confirmo qué hace `norm` (para el match de encabezados) y pruebo los lectores con un Excel sintético antes de entregarte el texto.
+
+`norm` mayusculiza/quita acentos y vuelve "_" en espacio, así que mis encabezados calzan. Y como `build_model` **normaliza por share** (`tmf/Σtmf`), el formato del Peso (decimal o %) no afecta el reparto. Ahora pruebo los lectores nuevos contra los helpers REALES del script con un Excel sintético.
+
+Validado contra los helpers reales: `load_holdings`, `load_holding_activos` (Peso 8%→0.08, fórmulas vía `data_only`), y el AUM IFS+Intercorp = 1,500,000 usando la función real. Confirmo el ancla del flag `INCLUIR_*`.
+
+Validado contra los helpers reales del script (incluyendo el AUM IFS+Intercorp = 1,500,000 y el parseo de `8%`→0.08 y fórmulas vía `data_only`). Como `build_model` **normaliza por share**, el formato del Peso no afecta el reparto. Acá van las **4 piezas** con su ubicación exacta.
+
+---
+
+### Pieza 1 — Flag de configuración
+**Pega esto** justo después de `INCLUIR_EMPRESAS_HOJA = True` (línea ~381):
+```python
+INCLUIR_HOLDINGS = True   # emisores compuestos (holding) con hoja de activos propia
+```
+
+---
+
+### Pieza 2 — Bloque de funciones nuevas
+**Pega este bloque** justo **antes** de `def merge_sectores(listas_districts):` (línea ~1732):
+```python
+# ==============================================================================
+# 7-quater) HOLDINGS — emisor de cartera compuesto: hoja de activos propia +
+#           AUM = suma de uno o más emisores de "Valorización" × factor.
+#   Patrón declarativo: cada caso futuro = un renglón en la hoja 'Holdings' + su
+#   hoja de activos. No requiere tocar lógica.
+# ==============================================================================
+HOLDINGS_SHEET_HINTS = ["Holdings", "Holding"]
+
+def _peso_a_decimal(v):
+    """Peso a float. Blindado para celdas con fórmula (con data_only ya viene el
+    valor calculado). Acepta decimal (0.012), porcentaje ('8%') o texto ('0,12')."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    raw = str(v).strip()
+    s = raw.replace("%", "").replace(",", ".")
+    try:
+        x = float(s)
+    except ValueError:
+        return None
+    return x / 100.0 if "%" in raw else x
+
+
+def load_holdings(risk_path):
+    """Lee la hoja 'Holdings' (registro declarativo). Devuelve lista de dicts:
+    {holding, hojas:[...], sector, clase, aum_emisores:[...], factor}."""
+    import openpyxl
+    wb = openpyxl.load_workbook(risk_path, read_only=True, data_only=True)
+    hoja = None
+    for h in HOLDINGS_SHEET_HINTS:
+        for s in wb.sheetnames:
+            if norm(h) in norm(s):
+                hoja = s; break
+        if hoja:
+            break
+    if hoja is None:
+        wb.close(); return []
+    rows = list(wb[hoja].iter_rows(min_row=1, values_only=True)); wb.close()
+    if not rows:
+        return []
+    head = [norm(c) for c in rows[0]]
+    def idx(*names):
+        for nm in names:
+            if norm(nm) in head:
+                return head.index(norm(nm))
+        return None
+    iH = idx("Holding"); iHA = idx("Hoja_Activos", "Hoja Activos")
+    iS = idx("Sector"); iC = idx("Clase")
+    iAE = idx("AUM_Emisores", "AUM Emisores"); iF = idx("AUM_Factor", "AUM Factor", "Factor")
+    out = []
+    for r in rows[1:]:
+        if iH is None or r[iH] is None:
+            continue
+        hojas = [x.strip() for x in str(r[iHA]).split(";")] if (iHA is not None and r[iHA]) else []
+        emis = [x.strip() for x in str(r[iAE]).split(";")] if (iAE is not None and r[iAE]) else [str(r[iH]).strip()]
+        fac = _peso_a_decimal(r[iF]) if (iF is not None and r[iF] is not None) else 1.0
+        out.append({"holding": str(r[iH]).strip(), "hojas": hojas,
+                    "sector": (str(r[iS]).strip() if iS is not None and r[iS] else SECTOR_FINANCIERO),
+                    "clase": (str(r[iC]).strip() if iC is not None and r[iC] else ""),
+                    "aum_emisores": emis, "factor": (fac if fac is not None else 1.0)})
+    return out
+
+
+def load_holding_activos(risk_path, hojas):
+    """Lee la(s) hoja(s) de activos de un holding y devuelve un DataFrame con la
+    forma que espera build_model (empresa se setea luego al nombre del holding).
+    El 'Peso' es el peso de reparto; build_model lo normaliza por share."""
+    import openpyxl, pandas as pd
+    filas = []
+    wb = openpyxl.load_workbook(risk_path, read_only=True, data_only=True)
+    for nombre_hoja in hojas:
+        hoja_real = _buscar_hoja(wb.sheetnames, nombre_hoja)
+        if not hoja_real:
+            log(f"Holdings: hoja de activos '{nombre_hoja}' no encontrada; se omite.", "WARN")
+            continue
+        rows = list(wb[hoja_real].iter_rows(min_row=1, values_only=True))
+        if not rows:
+            continue
+        head = [norm(c) for c in rows[0]]
+        def idx(*names):
+            for nm in names:
+                if norm(nm) in head:
+                    return head.index(norm(nm))
+            return None
+        iEmp = idx("Empresa"); iBL = idx("Business Line", "Linea de Negocio")
+        iAct = idx("Activo"); iDep = idx("Departamento", "Depto")
+        iProv = idx("Provincia"); iDist = idx("Distrito")
+        iPeso = idx("Peso", "Participacion", "Ponderacion")
+        if iDist is None or iPeso is None:
+            log(f"Holdings: hoja '{hoja_real}' sin columnas Distrito/Peso; se omite.", "WARN")
+            continue
+        for r in rows[1:]:
+            peso = _peso_a_decimal(r[iPeso]) if iPeso is not None else None
+            if peso is None or peso <= 0:
+                continue
+            filas.append({
+                "empresa": None,
+                "titular": (str(r[iEmp]).strip() if iEmp is not None and r[iEmp] else ""),
+                "business_line": (str(r[iBL]).strip() if iBL is not None and r[iBL] else ""),
+                "unidad_minera": (str(r[iAct]).strip() if iAct is not None and r[iAct] else None),
+                "mineral": (str(r[iBL]).strip() if iBL is not None and r[iBL] else "Activo"),
+                "unidad": "", "unidad_norm": "holding",
+                "depto": (str(r[iDep]).strip() if iDep is not None and r[iDep] else None),
+                "prov": (str(r[iProv]).strip() if iProv is not None and r[iProv] else None),
+                "dist": (str(r[iDist]).strip() if iDist is not None and r[iDist] else None),
+                "acum": peso, "factor": 1.0, "tmf": peso,
+            })
+    wb.close()
+    return pd.DataFrame(filas)
+```
+
+---
+
+### Pieza 3 — Integración en `main()`
+**Reemplaza** en `main()` la línea/bloque de fusión (línea ~5495):
+```python
+    # ---------- FUSIÓN POR DISTRITO ----------
+    districts = merge_sectores(listas)
+```
+**por esto** (agrega el bloque de holdings justo antes):
+```python
+    # ---------- HOLDINGS (emisor compuesto: hoja de activos propia + AUM combinado) ----------
+    holdings_aum = []   # [(holding, AUM, clase)] -> para ajustar exp_clase más abajo
+    if INCLUIR_HOLDINGS:
+        try:
+            holdings = load_holdings(risk_path)
+            if holdings:
+                emis_ref = sorted({e for h in holdings for e in h["aum_emisores"]})
+                exp_ref = load_exposicion_sector(
+                    risk_path, sheet_val, {e: e for e in emis_ref}, emis_ref, "holdings")
+                for h in holdings:
+                    df_h = load_holding_activos(risk_path, h["hojas"])
+                    if df_h.empty:
+                        log(f"Holding '{h['holding']}': sin activos válidos; se omite.", "WARN")
+                        continue
+                    df_h["empresa"] = h["holding"]
+                    # AUM del holding = suma de los emisores de 'AUM_Emisores' × factor
+                    aum_h = sum(exp_ref.get(e, 0.0) for e in h["aum_emisores"]) * h["factor"]
+                    # --- ALTERNATIVA: solo el AUM propio del holding (sin sumar otros) ---
+                    # aum_h = exp_ref.get(h["holding"], 0.0) * h["factor"]
+                    log(f"Holding '{h['holding']}': AUM S/ {aum_h:,.0f} "
+                        f"(= {' + '.join(h['aum_emisores'])} x {h['factor']}); "
+                        f"{len(df_h)} activo(s) de {h['hojas']}.")
+                    _add_sector(df_h, {h["holding"]: aum_h}, [h["holding"]], h["sector"])
+                    holdings_aum.append((h["holding"], aum_h, h["clase"]))
+        except SystemExit:
+            raise
+        except Exception as e:
+            import traceback
+            log(f"No se pudieron integrar los holdings: {e}\n{traceback.format_exc()}", "WARN")
+
+    # ---------- FUSIÓN POR DISTRITO ----------
+    districts = merge_sectores(listas)
+```
+
+---
+
+### Pieza 4 — Consistencia de clase/AUM (justo después de leer la clase)
+**Pega esto** inmediatamente después de `exp_clase, aum_cartera = load_exposicion_clase(risk_path, sheet_val)` (línea ~5499):
+```python
+    # Holdings: el AUM del emisor compuesto (p. ej. IFS) refleja el AUM combinado ya
+    # repartido, para que classFrac y el AUM de cartera queden consistentes con los aportes.
+    for _hn, _aum_h, _clase in holdings_aum:
+        _prev = exp_clase.get(_hn, {"TOTAL": 0.0, "RENTA FIJA": 0.0, "RENTA VARIABLE": 0.0})
+        _ck = "RENTA FIJA" if "FIJA" in str(_clase).upper() else "RENTA VARIABLE"
+        _delta = _aum_h - float(_prev.get("TOTAL", 0.0) or 0.0)
+        exp_clase[_hn] = {"TOTAL": _aum_h, "RENTA FIJA": 0.0, "RENTA VARIABLE": 0.0}
+        exp_clase[_hn][_ck] = _aum_h
+        # (opcional) sumar la diferencia al AUM de cartera mostrado en cabecera:
+        if isinstance(aum_cartera, dict):
+            aum_cartera["TODOS"] = aum_cartera.get("TODOS", 0.0) + _delta
+            aum_cartera[_ck] = aum_cartera.get(_ck, 0.0) + _delta
+```
+
+---
+
+Con esto: IFS entra como **RENTA FIJA** (aparece en Resumen y Renta Fija), con AUM = IFS + Intercorp Perú × factor, repartido por los pesos de la hoja `Inretail Corp`, y fluye solo por scores/FEN/regiones/Excel. **Intercorp Perú sigue intacto** como emisor propio (RV). Para volver a "solo IFS": cambia `AUM_Emisores` a `IFS` en la hoja, o descomenta la línea ALTERNATIVA. Para el escenario 60%/80%: pon `0.6`/`0.8` (o `60%`/`80%`) en `AUM_Factor`.
+
+Una sugerencia final para tu tranquilidad: corre el **script de auditoría** que te di después de aplicar esto; su hoja de checks verifica justamente que *la suma del AUM repartido por distrito = AUM del holding*, así confirmas que IFS quedó bien integrado.
