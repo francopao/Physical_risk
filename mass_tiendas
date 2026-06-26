@@ -1,0 +1,137 @@
+# %% IMPORTS
+import time
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select, WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from openpyxl import Workbook
+
+URL = "https://www.tiendasmass.com.pe/ubicame/"
+
+ID_CIUDAD = "select-ciudad"      # equivale a "Departamento" en el output
+ID_LOCALES = "locales"           # <ul> con todas las tiendas
+SEL_LI = "#locales li"           # cada tienda
+SEL_NOMBRE = "p.tienda-nombre"   # nombre de la tienda dentro del li
+
+TIMEOUT = 25
+
+
+# %% UTILIDADES
+def crear_driver(headless=False):
+    """Crea el driver de Chrome. Selenium Manager resuelve el chromedriver solo."""
+    opts = Options()
+    if headless:
+        opts.add_argument("--headless=new")
+    opts.add_argument("--window-size=1366,900")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    driver = webdriver.Chrome(options=opts)
+    return driver
+
+
+def esperar(driver):
+    return WebDriverWait(driver, TIMEOUT)
+
+
+def ciudades_validas(driver):
+    """Devuelve la lista de ciudades (departamentos) del primer selector, sin el placeholder."""
+    elem = esperar(driver).until(EC.presence_of_element_located((By.ID, ID_CIUDAD)))
+    sel = Select(elem)
+    return [o.text.strip() for o in sel.options if o.get_attribute("value")]
+
+
+def seleccionar_ciudad(driver, nombre_ciudad):
+    """
+    Selecciona la ciudad por texto visible y dispara el evento 'change'
+    para que el JS de la página filtre las tiendas (no hay postback de servidor).
+    """
+    elem = esperar(driver).until(EC.element_to_be_clickable((By.ID, ID_CIUDAD)))
+    Select(elem).select_by_visible_text(nombre_ciudad)
+    # Forzamos el evento change por si select_by_visible_text no lo propaga
+    driver.execute_script(
+        "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));", elem
+    )
+    time.sleep(0.8)  # breve respiro para que el filtro JS actualice el DOM
+
+
+def extraer_tiendas_visibles(driver):
+    """
+    Extrae las tiendas actualmente visibles del listado.
+    Cada <li> trae data-ciudad (Departamento), data-distrito (Provincia)
+    y el nombre dentro de p.tienda-nombre. Filtramos por visibilidad real
+    para quedarnos solo con las de la ciudad seleccionada.
+    """
+    filas = []
+    lis = driver.find_elements(By.CSS_SELECTOR, SEL_LI)
+    for li in lis:
+        # Solo tiendas visibles (el JS oculta las que no corresponden con display:none)
+        if not li.is_displayed():
+            continue
+        departamento = (li.get_attribute("data-ciudad") or "").strip()
+        provincia = (li.get_attribute("data-distrito") or "").strip()
+        try:
+            nombre = li.find_element(By.CSS_SELECTOR, SEL_NOMBRE).text.strip()
+        except Exception:
+            nombre = ""
+        if nombre:
+            filas.append((departamento, provincia, nombre))
+    return filas
+
+
+# %% SCRAPER PRINCIPAL
+def scrapear():
+    driver = crear_driver(headless=False)
+    filas = []
+
+    try:
+        driver.get(URL)
+        esperar(driver).until(EC.presence_of_element_located((By.ID, ID_LOCALES)))
+
+        ciudades = ciudades_validas(driver)
+        print(f"Ciudades (departamentos) detectadas: {len(ciudades)}")
+
+        for ciudad in ciudades:
+            seleccionar_ciudad(driver, ciudad)
+            tiendas = extraer_tiendas_visibles(driver)
+
+            # Si tras elegir la ciudad no hay tiendas visibles, pasamos a la siguiente
+            if not tiendas:
+                print(f"  {ciudad}: sin tiendas, se omite.")
+                continue
+
+            filas.extend(tiendas)
+            print(f"  {ciudad}: {len(tiendas)} tienda(s)")
+
+    finally:
+        driver.quit()
+
+    return filas
+
+
+# %% EXPORTAR A EXCEL
+def exportar_excel(filas, ruta="tiendas_mass.xlsx"):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Tiendas"
+    ws.append(["Departamento", "Provincia", "Tienda"])
+
+    # Eliminamos duplicados conservando el orden de aparición
+    vistos = set()
+    for fila in filas:
+        if fila not in vistos:
+            vistos.add(fila)
+            ws.append(list(fila))
+
+    for col, ancho in zip("ABC", (18, 28, 55)):
+        ws.column_dimensions[col].width = ancho
+
+    wb.save(ruta)
+    print(f"\nExcel guardado en: {ruta}  ({len(vistos)} filas únicas)")
+
+
+# %% EJECUCIÓN
+if __name__ == "__main__":
+    datos = scrapear()
+    exportar_excel(datos)
