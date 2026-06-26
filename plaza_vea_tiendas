@@ -1,0 +1,192 @@
+# %% IMPORTS
+import time
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select, WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from openpyxl import Workbook
+
+URL = "https://m.plazavea.com.pe/nuestras-tiendas"
+
+# IDs de los tres combos (ASP.NET WebForms)
+ID_DEP = "PortalPlaceHolder_ctl00_cbo_Departamento"
+ID_PROV = "PortalPlaceHolder_ctl00_cbo_Provincia"
+ID_DIST = "PortalPlaceHolder_ctl00_cbo_Distrito"
+
+# Contenedores de resultado
+SEL_LISTADO = ".WEB_nuestrasTiendasListado"        # donde aparecen las tiendas
+SEL_NOMBRE_TIENDA = ".WEB_CONTE_TList_Text"        # span con el nombre de cada tienda
+ID_MENSAJE = "div_mensaje"                          # "Por el momento no tenemos tiendas aqui..."
+
+TIMEOUT = 25
+
+
+# %% UTILIDADES
+def crear_driver(headless=False):
+    """Crea el driver de Chrome. Selenium Manager resuelve el chromedriver solo."""
+    opts = Options()
+    if headless:
+        opts.add_argument("--headless=new")
+    opts.add_argument("--window-size=1366,900")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--no-sandbox")
+    # Útil para evitar bloqueos por User-Agent en algunos casos
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    driver = webdriver.Chrome(options=opts)
+    driver.implicitly_wait(0)
+    return driver
+
+
+def esperar(driver):
+    return WebDriverWait(driver, TIMEOUT)
+
+
+def seleccionar_y_esperar_postback(driver, id_select, value):
+    """
+    Selecciona un value en un combo que dispara autopostback de ASP.NET.
+    Toma referencia al elemento, selecciona, y espera a que se ponga 'stale'
+    (señal de que la página recargó) y luego a que el combo vuelva a existir.
+    """
+    elem = esperar(driver).until(EC.presence_of_element_located((By.ID, id_select)))
+    Select(elem).select_by_value(value)
+    # Esperar el postback: el elemento viejo queda obsoleto
+    try:
+        esperar(driver).until(EC.staleness_of(elem))
+    except TimeoutException:
+        # Si no hubo recarga completa, damos un respiro mínimo
+        time.sleep(1.0)
+    # Esperar a que el DOM termine de cargar
+    esperar(driver).until(
+        lambda d: d.execute_script("return document.readyState") == "complete"
+    )
+
+
+def opciones_validas(driver, id_select):
+    """
+    Devuelve [(value, texto), ...] de un combo, excluyendo '-- Todos --' (value -1).
+    Re-localiza el combo en cada llamada para evitar referencias obsoletas.
+    """
+    try:
+        elem = esperar(driver).until(EC.presence_of_element_located((By.ID, id_select)))
+        sel = Select(elem)
+        res = []
+        for o in sel.options:
+            val = o.get_attribute("value")
+            txt = o.text.strip()
+            if val is not None and val != "-1" and txt and not txt.startswith("--"):
+                res.append((val, txt))
+        return res
+    except StaleElementReferenceException:
+        time.sleep(0.5)
+        return opciones_validas(driver, id_select)
+
+
+def hay_tiendas(driver):
+    """
+    True si el listado tiene tiendas. False si aparece el mensaje de 'no hay tiendas'
+    o el listado está vacío.
+    """
+    # 1) Si el mensaje rojo está visible -> no hay tiendas
+    msgs = driver.find_elements(By.ID, ID_MENSAJE)
+    if msgs and msgs[0].is_displayed() and msgs[0].text.strip():
+        return False
+    # 2) Si hay nombres de tienda en el listado -> sí hay
+    nombres = driver.find_elements(By.CSS_SELECTOR, f"{SEL_LISTADO} {SEL_NOMBRE_TIENDA}")
+    return len(nombres) > 0
+
+
+def extraer_nombres_tiendas(driver):
+    """Extrae dinámicamente los nombres de tienda del listado actual."""
+    nombres = driver.find_elements(By.CSS_SELECTOR, f"{SEL_LISTADO} {SEL_NOMBRE_TIENDA}")
+    return [n.text.strip() for n in nombres if n.text.strip()]
+
+
+# %% SCRAPER PRINCIPAL
+def scrapear():
+    driver = crear_driver(headless=False)
+    filas = []  # (Departamento, Provincia, Distrito, Tienda)
+
+    try:
+        driver.get(URL)
+        esperar(driver).until(EC.presence_of_element_located((By.ID, ID_DEP)))
+
+        departamentos = opciones_validas(driver, ID_DEP)
+        print(f"Departamentos detectados: {len(departamentos)}")
+
+        for dep_val, dep_txt in departamentos:
+            print(f"\n=== DEPARTAMENTO: {dep_txt} ===")
+            seleccionar_y_esperar_postback(driver, ID_DEP, dep_val)
+
+            # Si tras elegir el departamento no hay tiendas, no perdemos tiempo
+            # inspeccionando provincia/distrito.
+            if not hay_tiendas(driver):
+                print(f"  -> Sin tiendas en {dep_txt}. Se salta provincia/distrito.")
+                continue
+
+            provincias = opciones_validas(driver, ID_PROV)
+            if not provincias:
+                # No hay provincias listadas pero sí tiendas (caso raro):
+                # guardamos lo visible sin provincia/distrito.
+                for tienda in extraer_nombres_tiendas(driver):
+                    filas.append((dep_txt, "", "", tienda))
+                continue
+
+            for prov_val, prov_txt in provincias:
+                seleccionar_y_esperar_postback(driver, ID_PROV, prov_val)
+
+                if not hay_tiendas(driver):
+                    print(f"  {prov_txt}: sin tiendas, se salta distrito.")
+                    continue
+
+                distritos = opciones_validas(driver, ID_DIST)
+                if not distritos:
+                    for tienda in extraer_nombres_tiendas(driver):
+                        filas.append((dep_txt, prov_txt, "", tienda))
+                    continue
+
+                for dist_val, dist_txt in distritos:
+                    seleccionar_y_esperar_postback(driver, ID_DIST, dist_val)
+
+                    if not hay_tiendas(driver):
+                        continue
+
+                    tiendas = extraer_nombres_tiendas(driver)
+                    for t in tiendas:
+                        filas.append((dep_txt, prov_txt, dist_txt, t))
+                    if tiendas:
+                        print(f"  {prov_txt} / {dist_txt}: {len(tiendas)} tienda(s)")
+
+    finally:
+        driver.quit()
+
+    return filas
+
+
+# %% EXPORTAR A EXCEL
+def exportar_excel(filas, ruta="tiendas_plazavea.xlsx"):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Tiendas"
+    ws.append(["Departamento", "Provincia", "Distrito", "Tienda"])
+
+    # Eliminamos duplicados conservando orden
+    vistos = set()
+    for fila in filas:
+        if fila not in vistos:
+            vistos.add(fila)
+            ws.append(list(fila))
+
+    # Ancho de columnas básico
+    for col, ancho in zip("ABCD", (18, 16, 22, 40)):
+        ws.column_dimensions[col].width = ancho
+
+    wb.save(ruta)
+    print(f"\nExcel guardado en: {ruta}  ({len(vistos)} filas únicas)")
+
+
+# %% EJECUCIÓN
+if __name__ == "__main__":
+    datos = scrapear()
+    exportar_excel(datos)
