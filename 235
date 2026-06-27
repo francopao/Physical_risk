@@ -1,0 +1,47 @@
+Tienes razón, te lo aterrizo. La clave es que **todos los cambios van en el SEGUNDO `_HTML_TEMPLATE`** del archivo: el del módulo de activos (el que usa **Leaflet**, no Plotly). Hay otro `_HTML_TEMPLATE` antes (el dashboard principal, que sí usa Plotly) — **ese NO se toca**. Déjame sacarte los números de línea reales con un anclaje exacto que puedas buscar con Ctrl+F en Spyder.
+
+Tengo los anclajes. Antes de dártelos, déjame confirmar cuánto se desplazó tu archivo respecto a esta base (porque ya le metiste lo de Holdings), para darte el número de línea correcto y no uno engañoso.
+
+Confirmado: tu archivo actual tiene **~130 líneas más** que esta base (por todo lo de Holdings que ya pegaste), así que los números de línea de abajo son de la base — **en tu archivo súmales ~130**. Pero lo infalible es el **Ctrl+F** con el texto exacto que te doy: te lleva justo al punto sin importar el desfase.
+
+**Primero, ubícate en el template correcto.** En Spyder, Ctrl+F y busca `_HTML_TEMPLATE = r"""`. Hay dos coincidencias (y una `_FEN_...` que ignoras). La **segunda** coincidencia (base: línea 4301; en tu archivo ~4430) es el inicio del dashboard de activos: ese bloque usa **Leaflet**. Todos los pegues van dentro de ese bloque. (El primero, el del dashboard principal, ya usa Plotly y NO se toca.)
+
+Ahora los 4 pegues, en orden:
+
+**Pegue 1 — Plotly (head de activos).** Ctrl+F:
+```
+unpkg.com/leaflet@1.9.4/dist/leaflet.js
+```
+Te lleva a la línea (base 4306 / tu archivo ~4436). Es la única vez que aparece "leaflet.js". **Justo debajo** de esa línea pega la línea de Plotly del Pegue 1.
+
+**Pegue 2 — HTML de los dos charts.** Ctrl+F:
+```
+id="secScores"
+```
+Te lleva a `<div class="dos-cols" id="secScores"></div>` (base 4449 / ~4579). Es única. **En la línea siguiente** (justo antes de `<details class="metod">`) pega el bloque HTML del Pegue 2.
+
+**Pegue 3 — las funciones JS.** Ctrl+F:
+```
+function initControles(){
+```
+Te lleva a esa línea (base 5297 / ~5427). **Inmediatamente arriba** de su cajita de comentario `// CONTROLES` pega todo el bloque JS del Pegue 3. (Da igual el punto exacto mientras esté dentro del `<script>`; arriba de `initControles` queda limpio.)
+
+**Pegue 4 — la línea de refresco.** Ctrl+F:
+```
+if(typeof buildScoreSector==='function') buildScoreSector();
+```
+Te lleva a la línea (base 5120 / ~5250), que está **dentro de `redibujarTablas()`**. Es única. **Justo debajo** de ella pega:
+```javascript
+  if(typeof buildEstrategia==='function') buildEstrategia();
+```
+
+Resumen visual de a qué sección pertenece cada una:
+
+| Pegue | Ctrl+F | Línea base / tu archivo | Acción |
+|---|---|---|---|
+| 1 | `leaflet@1.9.4/dist/leaflet.js` | 4306 / ~4436 | línea de Plotly **debajo** |
+| 2 | `id="secScores"` | 4449 / ~4579 | bloque HTML **debajo** |
+| 3 | `function initControles(){` | 5297 / ~5427 | bloque JS **arriba** |
+| 4 | `buildScoreSector==='function'` | 5120 / ~5250 | 1 línea **debajo** |
+
+Cómo verificar que quedó bien: tras correr el script, abre el `Dashboard_Activos_Riesgo_*.html` nuevo; al final (debajo de "Score por empresa / por sector") deben aparecer las dos tarjetas nuevas, y al cambiar de pestaña Resumen/RV/RF deben redibujarse. Si una sale en blanco, casi siempre es que el pegue cayó en el `_HTML_TEMPLATE` equivocado (el principal en vez del de activos) — avísame y lo revisamos.
